@@ -1,7 +1,7 @@
 import { researchOAuth, nativeResearchOwner } from "./oauth.js";
 
 const VERSION = "2026-07-28";
-const RELEASE = "1.2.0";
+const RELEASE = "1.3.0";
 const EMPTY_HASH = "0".repeat(64);
 const kinds = [
   "goal", "question", "task", "definition", "proposition", "lemma", "theorem",
@@ -14,6 +14,8 @@ const relations = ["related", "depends_on", "proves", "refutes", "reduces_to",
   "generalizes", "corrects", "replaces", "equivalent", "stronger_than", "weaker_than", "special_case_of", "resolved_by", "verifies"];
 const messageKinds = ["discussion", "question", "proposal", "objection", "request",
   "reply", "correction", "announcement"];
+const messageOrigins = ["user_directive", "agent_proposal", "agent_report", "system_notice"];
+const artifactTypes = ["formal_proof", "program", "dataset", "research_material", "other"];
 const str = (maxLength, minLength = 1) => ({ type: "string", minLength, maxLength });
 const int = (minimum, maximum = Number.MAX_SAFE_INTEGER) => ({ type: "integer", minimum, maximum });
 const en = (...values) => ({ type: "string", enum: values });
@@ -22,7 +24,7 @@ const id = { ...str(36, 36), pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9
 const obj = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false });
 const arr = (items, maxItems) => ({ type: "array", items, maxItems });
 const slug = { ...str(64), pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$" };
-const refPattern = id.pattern.slice(1, -1) + "|[0-9a-f]{8}";
+const refPattern = id.pattern.slice(1, -1) + "|[0-9a-f]{8}|ART-[0-9]{6,}";
 const ref = { ...str(36, 8), pattern: "^(?:" + refPattern + ")$" };
 const pageRef = { ...str(53, 8), pattern: "^(?:" + refPattern + ")(?:@[1-9][0-9]{0,15})?$" };
 const base = { project: slug, session_id: ref };
@@ -37,15 +39,29 @@ const retrieve = {
   depth: int(0, 3), related_full: bool, sort: en("recent", "oldest", "revision_desc", "revision_asc"),
 };
 const filters = { author: ref, since: str(35), until: str(35), from_revision: int(1), to_revision: int(1) };
+const libraryRef = obj({
+  library_file_id: str(512), file_id: str(512), version_id: str(512),
+  filename: str(256), location: str(1024), description: str(1000),
+}, []);
 const file = obj({
-  filename: str(256), provider: en("chatgpt_library", "r2", "external"), file_id: str(512),
+  type: en("library_file", "space_page", "r2_file", "external_file"),
+  filename: str(256), provider: en("chatgpt_library", "r2", "external"),
+  library_file_id: str(512), file_id: str(512), version_id: str(512),
   location: str(1024), version: str(128), sha256: { ...str(64, 64), pattern: "^[0-9a-fA-F]{64}$" },
-  description: str(1000),
-}, ["filename", "provider"]);
+  space_id: str(512), page_id: str(512), url: str(2048), description: str(1000),
+}, []);
+const formalProof = obj({
+  formal_system: str(128), verifier: str(256), verifier_version: str(128), command: str(2000),
+  axioms: arr(str(1000), 64), verification_result: en("not_run", "accepted", "rejected", "error"),
+  verification_exit_code: int(0, 255), proof_file: libraryRef, verification_log: libraryRef,
+  related_rn: arr(str(32), 64), related_artifacts: arr(str(32), 64),
+  reproduction: obj({ environment: str(512), verifier: str(256), verifier_version: str(128),
+    command: str(2000), result: en("accepted", "rejected", "error"), exit_code: int(0, 255), log_file: libraryRef }, []),
+}, []);
 const details = obj({
   statement: str(8000), conditions: str(6000), proof: str(32000),
-  assumptions: arr(str(1500), 16), verification: en("unchecked", "reviewed", "formalized", "failed"),
-  verification_notes: str(6000), verifies_version: int(1), files: arr(file, 12),
+  assumptions: arr(str(1500), 16), verification: en("unchecked", "reviewed", "draft", "formalized", "kernel_checked", "reproduced", "failed"),
+  formal_proof: formalProof, verification_notes: str(6000), verifies_version: int(1), files: arr(file, 40),
   literature: obj({ doi: str(512), arxiv_id: str(100), source: str(2000), theorem_number: str(200),
     claim: str(8000), conditions: str(6000) }),
   novelty: obj({ status: en("unchecked", "known", "partly_known", "candidate_novel", "inconclusive"), evidence: str(6000) }),
@@ -67,30 +83,31 @@ tool("join", "Create or resume a project session. Keep session_id. Reuse request
 scoped("overview", "Get goals and the research team's focus, results, and checkpoints. Last activity is recorded activity.", {
   ...retrieve, per_session: int(1, 8), limit: int(1, 50), offset: int(0),
 });
-write("create", "Create a research page. Use Markdown and LaTeX. Mark hypotheses and unproven assumptions explicitly.", {
-  kind: en(...kinds), ...pageFields,
+write("create", "Create a research page. Use Markdown and LaTeX. Mark hypotheses and unproven assumptions explicitly. Set artifact_type to register a file package and receive an ART number in the same atomic write. details.statement and conditions hold the proposition and hypotheses; details.formal_proof records the formal system, proof file, verifier evidence, axioms, logs, and related RN/ART.", {
+  kind: en(...kinds), ...pageFields, artifact_type: en(...artifactTypes),
 }, ["kind", "title", "body"]);
-scoped("read", "Read page_id or a batch of page_ids (short ID or UUID; @version supported). Includes discussion, dependencies, and corrections.", {
+scoped("read", "Read page_id or a batch of page_ids (short ID, UUID, or ART number; @version supported). Includes discussion, dependencies, and corrections.", {
   ...retrieve, page_id: pageRef, page_ids: { ...arr(pageRef, 30), minItems: 1 }, version: int(1),
   affected_version: int(1), offset: int(0), limit: int(1, 50),
 });
-write("update", "Edit a page with expected_version. details replaces the entire details object. correction describes an error in a specific earlier version and emits an important change.", {
+write("update", "Edit a page with expected_version. details replaces the entire details object. Use details.statement/conditions for the proposition and hypotheses, and details.formal_proof for formal system, proof file, verifier, command, axioms, result, log, related RN/ART, and reproduction evidence. kernel_checked requires accepted with exit code 0 and Library proof/log references.", {
   page_id: ref, expected_version: int(1), ...pageFields,
   correction: obj({ version: int(1), reason: str(2000) }, ["version", "reason"]),
 }, ["page_id", "expected_version"]);
-scoped("search", "Search pages and visible messages. AND, OR, NOT, phrases in double quotes. Returns text and related context by default. Omit query to browse.", {
+scoped("search", "Search pages and visible messages. Filter by artifact_number such as ART-000001 or use ART numbers in page_id for read/update. AND, OR, NOT, phrases in double quotes. Returns text and related context by default. Omit query to browse.", {
   ...retrieve, ...filters, query: str(512, 0), scope: en("pages", "messages", "all"), kind: en(...kinds),
-  status: en(...statuses), research_number: str(32), number_from: int(1), number_to: int(1),
+  status: en(...statuses), research_number: str(32), artifact_number: str(32), number_from: int(1), number_to: int(1),
   number_prefix: en("RN", "R", "G", "L"), offset: int(0), limit: int(1, 50),
 });
 write("relate", "Add or remove a typed relationship. depends_on points from a result to its premise. target_version pins an immutable version; omit for a floating link.", {
   source: ref, target: pageRef, relation: en(...relations), target_version: int(1), remove: bool,
 }, ["source", "target", "relation"]);
-write("send", "Post a message to a page, the project, or one session. Replies inherit page and direct scope. Requests and corrections require explicit acknowledgement.", {
+write("send", "Post a message to a page, the project, or one session. Replies inherit page and direct scope. Set origin and, when available, keep the user original_text separate from the AI summary. A successful send means stored, not read; retrieval and explicit acknowledgement are tracked separately.", {
   page_id: ref, to_session: ref, reply_to: id, kind: en(...messageKinds), body: str(12000), important: bool,
+  origin: en(...messageOrigins), original_text: str(12000, 0), summary: str(4000, 0),
   request_status: en("accepted", "in_progress", "resolved", "declined"),
 }, ["body"]);
-scoped("history", "Read visible discussion newest first, optionally limited to a page. Reuse next_before as before for older messages.", {
+scoped("history", "Read visible discussion newest first, optionally limited to a page. Includes provenance, original user text, AI summary, and retrieval/ack receipt fields. Reuse next_before as before for older messages.", {
   ...retrieve, ...filters, page_id: ref, kind: en(...messageKinds), thread_id: id,
   before: int(1), after: int(0), limit: int(1, 100),
 });
@@ -98,7 +115,7 @@ write("assign", "Claim/release a page or declare current focus with action=focus
   page_id: ref, action: en("claim", "release", "focus", "clear_focus"), target: str(500),
   method: str(800), obstacle: str(800), related_pages: arr(ref, 12),
 }, ["action"]);
-scoped("sync", "Fetch revision-ordered changes. Start with fetched_revision or an explicit after. For the next page, pass next_after and through together. Only ack confirms important notices. Set include_payload for full records. Request export_all to replay the owner's full archive (including direct messages) without moving the fetched cursor.", {
+scoped("sync", "Fetch revision-ordered changes. Retrieved messages receive a per-recipient receipt; only ack records explicit confirmation of important notices. Start with fetched_revision or an explicit after. For the next page, pass next_after and through together. Set include_payload for full records. Request export_all to replay the owner's full archive (including direct messages) without moving the fetched cursor.", {
   ...retrieve, after: int(0), through: int(0), limit: int(1, 100), mode: en("exact", "research"),
   export_all: bool, include_payload: bool, notices_after: int(0),
 });
@@ -109,14 +126,17 @@ tool("projects", "List your projects. Omit project and session_id for an account
   ...base, after: slug, limit: int(1, 50),
 }, []);
 
-scoped("publish", "Publish with title and body. Optional dependencies pin the version read; use id@version to choose explicitly. Reference links, a team or direct request, and a next step can be saved in the same operation. Supply request_id to distinguish intentionally identical posts.", {
-  ...key, ...pageFields, kind: en(...kinds), dependencies: arr(pageRef, 8), references: arr(pageRef, 8),
+scoped("publish", "Publish with title and body. Optional dependencies pin the version read; use id@version to choose explicitly. Reference links, a team or direct request, and a next step can be saved in the same operation. Set artifact_type to register a file package and receive an ART number atomically. Supply request_id to distinguish intentionally identical posts.", {
+  ...key, ...pageFields, kind: en(...kinds), artifact_type: en(...artifactTypes), dependencies: arr(pageRef, 8), references: arr(pageRef, 8),
   request: obj({ body: str(12000), to_session: ref }, ["body"]), next_step: str(1500),
 }, ["title", "body"]);
 scoped("revise", "Edit using a short page ID and the version you read. To notify dependents of a substantive correction, specify the corrected version and reason.", {
   ...key, page_id: ref, expected_version: int(1), ...pageFields, next_step: str(1500),
   correction: obj({ version: int(1), reason: str(2000) }, ["version", "reason"]),
 }, ["page_id", "expected_version"]);
+write("register_artifact", "Register an existing research page as one reusable artifact package. ART numbering is database-global and concurrency-safe; the existing RN and page ID are preserved. Store multiple Library file and Space page references in details.files before or after registration. Formal verification metadata is recorded directly on the page; no verification request message is needed.", {
+  page_id: ref, artifact_type: en(...artifactTypes),
+}, ["page_id", "artifact_type"]);
 tool("resume", "Resume an existing research session with its short ID, or join with a new unique request_id. Get the latest checkpoint, next step, related updates, and team or direct requests. Reuse next_after as after after processing results; the call does not acknowledge requests.", {
   project: slug, session_id: ref, ...key, ...common, ...retrieve, after: int(0), limit: int(1, 25), offset: int(0),
 }, ["project"]);
@@ -201,6 +221,7 @@ const resultBudget = a => a.budget_bytes ?? defaultBudget;
 const unique = values => [...new Set(values.filter(Boolean))];
 const byPage = (rows, key = "page") => Map.groupBy(rows, row => row[key]);
 const numberLabel = value => value == null ? null : "RN-" + value;
+const artifactLabel = value => value == null ? null : "ART-" + String(value).padStart(6, "0");
 const receiptView = a => a.view_id ?? "";
 function legacyNumbers(title) {
   return unique([...title.normalize("NFKC").matchAll(/(?:^|[^a-zA-Z\d])([RGL])(?:[- ]?)([0-9]+)(?:\s*[–—〜~\-]\s*(?:\1[- ]?)?([0-9]+))?(?![0-9a-zA-Z])/gi)]
@@ -246,8 +267,9 @@ const eventSummary = `CASE
     'kind',json_extract(payload,'$.page.kind'),
     'correction',json_extract(payload,'$.correction'))
   WHEN kind='message.sent' THEN json_object(
-    'page',json_extract(payload,'$.message.page'),'reply_to',json_extract(payload,'$.message.reply_to'),
-    'kind',json_extract(payload,'$.message.kind'),'excerpt',substr(json_extract(payload,'$.message.body'),1,500))
+    'id',json_extract(payload,'$.message.id'),'page',json_extract(payload,'$.message.page'),
+    'reply_to',json_extract(payload,'$.message.reply_to'),'kind',json_extract(payload,'$.message.kind'),
+    'origin',json_extract(payload,'$.message.origin'),'excerpt',substr(json_extract(payload,'$.message.body'),1,500))
   ELSE payload END AS payload`;
 const summaryCols = "id,kind,title,status,version,created_at,updated_at";
 function paginated(rows, limit, offset) {
@@ -323,7 +345,16 @@ class Research {
     return this.first("SELECT fetched,seen_at FROM sessions WHERE project=? AND id=?", this.project, actor);
   }
   async resolve(kind, value) {
-    if (!value || value.length !== 8) return value;
+    if (!value) return value;
+    if (kind === "page") {
+      const artifact = /^ART-([0-9]{6,})$/i.exec(value);
+      if (artifact) {
+        const row = await this.first("SELECT page FROM artifacts WHERE project=? AND number=?", this.project, Number(artifact[1]));
+        if (!row) fail("PAGE_NOT_FOUND", "Unknown ART number in this project.");
+        return row.page;
+      }
+    }
+    if (value.length !== 8) return value;
     const row = await this.first("SELECT entity FROM short_ids WHERE project=? AND kind=? AND short_id=?",
       this.project, kind, value);
     if (!row) fail(kind === "page" ? "PAGE_NOT_FOUND" : "SESSION_REQUIRED", "Unknown short " + kind + " ID in this project.");
@@ -509,18 +540,20 @@ class Research {
       WITH wanted AS (SELECT CAST(key AS INTEGER) AS ord,json_extract(value,'$.id') AS id,
         json_extract(value,'$.version') AS version FROM json_each(?))
       SELECT wanted.ord,p.id,p.kind,p.title,p.status,p.body,p.details,p.version,p.created_at,p.updated_at,
-        ev.payload AS historical,n.number,a.short_id
+        ev.payload AS historical,n.number,ar.number AS artifact_number,ar.artifact_type,a.short_id
       FROM wanted JOIN pages p ON p.project=? AND p.id=wanted.id
       LEFT JOIN events ev ON ev.project=p.project AND ev.entity=p.id AND ev.page_version=wanted.version
       LEFT JOIN research_numbers n ON n.project=p.project AND n.page=p.id
+      LEFT JOIN artifacts ar ON ar.project=p.project AND ar.page=p.id
       LEFT JOIN short_ids a ON a.project=p.project AND a.kind='page' AND a.entity=p.id
       WHERE wanted.version IS NULL OR ev.payload IS NOT NULL ORDER BY wanted.ord`,
     JSON.stringify(refs), this.project);
     if (!missing && rows.length !== refs.length) fail("PAGE_NOT_FOUND", "A requested page or version was not found.");
     const aliases = await this.pageAliases(rows.filter(v => !v.short_id).map(v => v.id));
-    return rows.map(({ ord, historical, number, short_id, ...row }) => {
+    return rows.map(({ ord, historical, number, artifact_number, artifact_type, short_id, ...row }) => {
       const page = historical ? JSON.parse(historical).page : pageRow(row);
       return { ...page, short_id: short_id ?? aliases.get(row.id), research_number: numberLabel(number),
+        artifact_number: artifactLabel(artifact_number), artifact_type: artifact_type ?? null,
         legacy_research_numbers: legacyNumbers(page.title) };
     });
   }
@@ -843,6 +876,11 @@ class Research {
     const number=await this.legacyNumberFilter(a);
     if (number?.ids) { where.push("coalesce(page,id) IN (SELECT value FROM json_each(?))"); filters.push(JSON.stringify(number.ids)); }
     else if (number) { where.push("number BETWEEN ? AND ?"); filters.push(number.lo,number.hi); }
+    if (a.artifact_number !== undefined) {
+      const match = /^(?:ART-)?([0-9]+)$/i.exec(a.artifact_number);
+      if (!match || !Number.isSafeInteger(Number(match[1])) || Number(match[1]) < 1) fail("INVALID_INPUT", "Use an ART number such as ART-000001.");
+      where.push("artifact_no=?"); filters.push(Number(match[1]));
+    }
     for (const [field,v,op] of [
       ["actor",a.author,"="],["page_kind",a.kind,"="],["status",a.status,"="],
       ["updated_at",dateFilter(a.since),">="],["updated_at",dateFilter(a.until),"<="],
@@ -853,30 +891,33 @@ class Research {
     const selects=[],params=[];
     if (scope!=="messages") {
       selects.push(`SELECT 'page' AS type,p.id,NULL AS page,sa.short_id,p.kind,p.kind AS page_kind,p.title,p.status,p.version,p.created_at,p.updated_at,
-        initial.actor,latest.revision,n.number,NULL AS target,NULL AS reply_to,substr(p.body,1,1000) AS excerpt,
+        initial.actor,latest.revision,n.number,ar.number AS artifact_no,NULL AS target,NULL AS reply_to,substr(p.body,1,1000) AS excerpt,
         p.title||char(10)||p.body||char(10)||p.details||char(10)||p.id||char(10)||coalesce(sa.short_id,'')||
-        char(10)||coalesce('RN-'||n.number,'') AS searchable
+        char(10)||coalesce('RN-'||n.number,'')||char(10)||coalesce('ART-'||printf('%06d',ar.number),'') AS searchable
         FROM pages p LEFT JOIN short_ids sa ON sa.project=p.project AND sa.kind='page' AND sa.entity=p.id
         LEFT JOIN events initial ON initial.project=p.project AND initial.entity=p.id AND initial.page_version=1
         LEFT JOIN events latest ON latest.project=p.project AND latest.entity=p.id AND latest.page_version=p.version
-        LEFT JOIN research_numbers n ON n.project=p.project AND n.page=p.id WHERE p.project=?`);
+        LEFT JOIN research_numbers n ON n.project=p.project AND n.page=p.id
+        LEFT JOIN artifacts ar ON ar.project=p.project AND ar.page=p.id WHERE p.project=?`);
       params.push(this.project);
     }
     if (scope!=="pages") {
       selects.push(`SELECT 'message' AS type,m.id,m.page,sa.short_id,m.kind,p.kind AS page_kind,NULL AS title,
         p.status,p.version,m.created_at,m.created_at AS updated_at,
-        m.actor,m.revision,n.number,m.target,m.reply_to,substr(m.body,1,1000) AS excerpt,
-        m.body||char(10)||coalesce(p.title,'')||char(10)||coalesce(sa.short_id,'')||char(10)||m.id AS searchable
+        m.actor,m.revision,n.number,ar.number AS artifact_no,m.target,m.reply_to,substr(m.body,1,1000) AS excerpt,
+        m.body||char(10)||coalesce(p.title,'')||char(10)||coalesce(sa.short_id,'')||char(10)||m.id||
+        char(10)||coalesce('ART-'||printf('%06d',ar.number),'') AS searchable
         FROM messages m LEFT JOIN pages p ON p.project=m.project AND p.id=m.page
         LEFT JOIN short_ids sa ON sa.project=p.project AND sa.kind='page' AND sa.entity=p.id
         LEFT JOIN research_numbers n ON n.project=p.project AND n.page=p.id
+        LEFT JOIN artifacts ar ON ar.project=m.project AND ar.page=p.id
         WHERE m.project=? AND (m.target IS NULL OR m.actor=? OR m.target=?)`);
       params.push(this.project,this.actor,this.actor);
     }
     const full=a.detail!=="brief", budget=resultBudget(a);
     const readLimit=full?Math.min(limit,16):limit;
     const rows=await this.rows(`WITH matches AS (${selects.join(" UNION ALL ")})
-      SELECT type,id,page,short_id,kind,title,status,version,created_at,updated_at,actor,revision,number,target,reply_to,excerpt,
+      SELECT type,id,page,short_id,kind,title,status,version,created_at,updated_at,actor,revision,number,artifact_no,target,reply_to,excerpt,
         count(*) OVER() AS total
       FROM matches ${where.length?"WHERE "+where.join(" AND "):""} ORDER BY ${order} LIMIT ? OFFSET ?`,
     ...params,...filters,readLimit+1,offset);
@@ -886,9 +927,10 @@ class Research {
       this.visibleMessages(selected.filter(x=>x.type==="message").map(x=>x.id)),
     ]):[[],[]];
     const pageMap=new Map(pages.map(p=>[p.id,p])), messageMap=new Map(messages.map(m=>[m.id,m]));
-    const items=rows.map(({total,number,...x})=>({
-      ...x, ...pageMap.get(x.id), ...(messageMap.has(x.id)&&{body:messageMap.get(x.id).body}),
-      research_number:numberLabel(number), ...(x.title&&{legacy_research_numbers:legacyNumbers(x.title)}),
+    const items=rows.map(({total,number,artifact_no,...x})=>({
+      ...x, ...pageMap.get(x.id), ...(messageMap.has(x.id)&&messageMap.get(x.id)),
+      research_number:numberLabel(number), artifact_number:artifactLabel(artifact_no),
+      ...(x.title&&{legacy_research_numbers:legacyNumbers(x.title)}),
     }));
     const out=resultPage(items,readLimit,offset,Math.floor(budget*(full?0.75:0.98)),(item,b)=>compactPage(item,b));
     out.total_matches=rows[0]?.total??0;
@@ -899,8 +941,11 @@ class Research {
   }
   async visibleMessages(ids) {
     if (!ids.length) return [];
-    return this.rows(`SELECT id,revision,page,actor,target,reply_to,kind,body,created_at FROM messages
-      WHERE project=? AND id IN (SELECT value FROM json_each(?)) AND ${visible}`,this.project,JSON.stringify(ids),this.actor,this.actor);
+    return this.rows(`SELECT m.id,m.revision,m.page,m.actor,m.target,m.reply_to,m.kind,m.body,m.created_at,
+        m.origin,m.original_text,m.summary,r.retrieved_at AS recipient_retrieved_at,r.acknowledged_at AS recipient_acknowledged_at
+      FROM messages m LEFT JOIN message_receipts r ON r.project=m.project AND r.message_id=m.id AND r.actor=?
+      WHERE m.project=? AND m.id IN (SELECT value FROM json_each(?)) AND (m.target IS NULL OR m.actor=? OR m.target=?)`,
+    this.actor,this.project,JSON.stringify(ids),this.actor,this.actor);
   }
   async history(a) {
     const limit=a.limit??15, budget=resultBudget(a);
@@ -917,12 +962,18 @@ class Research {
       thread(id) AS (SELECT id FROM ancestors WHERE reply_to IS NULL OR NOT EXISTS (SELECT 1 FROM allowed p WHERE p.id=ancestors.reply_to)
         UNION SELECT m.id FROM allowed m JOIN thread t ON t.id=m.reply_to)`:"";
     if(a.thread_id){where.push("id IN (SELECT id FROM thread)");vals.unshift(a.thread_id);}
-    const rows=await this.rows(`WITH RECURSIVE allowed AS (SELECT id,revision,page,actor,target,reply_to,kind,body,created_at
+    const rows=await this.rows(`WITH RECURSIVE allowed AS (SELECT project,id,revision,page,actor,target,reply_to,kind,body,created_at,origin,original_text,summary
       FROM messages WHERE project=? AND ${visible}) ${byThread}
       SELECT m.*, (SELECT json_extract(e.payload,'$.message.request_status') FROM events e WHERE e.project=? AND e.revision=m.revision) AS request_status,
+        (SELECT r.retrieved_at FROM message_receipts r WHERE r.project=m.project AND r.message_id=m.id
+          AND r.actor=CASE WHEN m.actor=? THEN m.target ELSE ? END) AS target_retrieved_at,
+        (SELECT r.acknowledged_at FROM message_receipts r WHERE r.project=m.project AND r.message_id=m.id
+          AND r.actor=CASE WHEN m.actor=? THEN m.target ELSE ? END) AS target_acknowledged_at,
+        (SELECT count(*) FROM message_receipts r WHERE r.project=m.project AND r.message_id=m.id) AS retrieved_by_count,
+        (SELECT count(*) FROM message_receipts r WHERE r.project=m.project AND r.message_id=m.id AND r.acknowledged_at IS NOT NULL) AS acknowledged_by_count,
         ${a.thread_id?"(SELECT count(*) FROM allowed c WHERE c.reply_to=m.id)":"NULL"} AS reply_count
       FROM allowed m ${where.length?"WHERE "+where.join(" AND "):""} ORDER BY revision ${order} LIMIT ?`,
-    this.project,this.actor,this.actor,...(a.thread_id?[vals.shift()]:[]),this.project,...vals,limit+1);
+    this.project,this.actor,this.actor,...(a.thread_id?[vals.shift()]:[]),this.project,this.actor,this.actor,this.actor,this.actor,...vals,limit+1);
     const data=resultPage(a.detail==="brief"?rows.map(m=>({...m,body:clip(m.body,700)})):rows,limit,0,budget,
       (m,b)=>({...m,body:clip(m.body,Math.max(200,b-700)),content_truncated:true}));
     return {items:data.items,omitted_in_batch:data.omitted_in_batch,
@@ -951,9 +1002,36 @@ class Research {
     }
     const hasMore = rows.length > items.length;
     const nextAfter = hasMore ? items.at(-1).revision : through;
+    for (const item of items) {
+      if (item.kind === "message.sent" && item.payload?.message && !item.payload.message.origin) {
+        item.payload.message.origin = "legacy_unknown";
+      } else if (item.kind === "message.sent" && item.payload?.id && !item.payload.origin) {
+        item.payload.origin = "legacy_unknown";
+      }
+    }
+    const retrievedMessages = items.filter(item => item.kind === "message.sent" && item.actor !== this.actor &&
+      (item.target == null || item.target === this.actor) && (item.payload?.message?.id || item.payload?.id))
+      .map(item => item.payload.message?.id ?? item.payload.id);
+    const syncStatements = [];
+    const retrievedAt = now();
     if (!a.export_all && after <= session.fetched && nextAfter > session.fetched) {
-      await this.run("UPDATE sessions SET fetched=max(fetched,?),seen_at=? WHERE project=? AND id=?",
-        nextAfter, now(), this.project, this.actor);
+      syncStatements.push(this.sql("UPDATE sessions SET fetched=max(fetched,?),seen_at=? WHERE project=? AND id=?",
+        nextAfter, retrievedAt, this.project, this.actor));
+    }
+    if (retrievedMessages.length) syncStatements.push(this.sql(`INSERT OR IGNORE INTO message_receipts(project,message_id,actor,retrieved_at)
+      SELECT ?,value,?,? FROM json_each(?)`, this.project, this.actor, retrievedAt, JSON.stringify(retrievedMessages)));
+    if (syncStatements.length) await this.batch(syncStatements);
+    if (retrievedMessages.length) {
+      const receipts = await this.rows(`SELECT message_id,retrieved_at,acknowledged_at FROM message_receipts
+        WHERE project=? AND actor=? AND message_id IN (SELECT value FROM json_each(?))`,
+      this.project, this.actor, JSON.stringify(retrievedMessages));
+      const receiptMap = new Map(receipts.map(row => [row.message_id,row]));
+      for (const item of items) {
+        const messageId = item.payload?.message?.id ?? item.payload?.id;
+        const receipt = messageId ? receiptMap.get(messageId) : null;
+        if (receipt) item.message_receipt = { state: receipt.acknowledged_at ? "acknowledged" : "retrieved",
+          retrieved_at: receipt.retrieved_at, acknowledged_at: receipt.acknowledged_at };
+      }
     }
     const result = { items, next_after: nextAfter, through, has_more: hasMore };
     if (!a.export_all && a.mode==="research") {
@@ -1012,11 +1090,12 @@ class Research {
           AND l.relation IN ('depends_on','proves','refutes','verifies','corrects','resolved_by','related')
       ), relevant AS MATERIALIZED (
         SELECT e.revision,e.actor,e.entity,e.kind AS change_kind,e.page_version,e.created_at,
-          m.id AS message_id,m.kind AS message_kind,m.reply_to,m.target,
+          m.id AS message_id,m.kind AS message_kind,m.reply_to,m.target,m.origin,m.original_text,m.summary,
           coalesce(m.page, CASE WHEN e.page_version IS NOT NULL OR e.kind='link.added' THEN e.entity END) AS page,
           p.title,
           coalesce(parent.actor,'') AS parent_actor,
           nr.delivered_at,coalesce(nr.acknowledged_at,legacy.acknowledged_at) AS acknowledged_at,
+          mr.retrieved_at AS message_retrieved_at,mr.acknowledged_at AS message_acknowledged_at,
           (e.important=1 OR m.target=?2 OR m.kind IN ('objection','correction','request')
             OR p.kind='counterexample'
             OR p.status='refuted'
@@ -1041,6 +1120,7 @@ class Research {
         LEFT JOIN messages m ON e.kind='message.sent' AND m.project=e.project AND m.revision=e.revision
         LEFT JOIN messages parent ON parent.project=m.project AND parent.id=m.reply_to
         LEFT JOIN pages p ON p.project=e.project AND p.id=coalesce(m.page, e.entity)
+        LEFT JOIN message_receipts mr ON mr.project=e.project AND mr.actor=?2 AND mr.message_id=m.id
         LEFT JOIN notice_receipts nr ON nr.project=e.project AND nr.actor=?2 AND nr.view_id=?5 AND nr.revision=e.revision
         LEFT JOIN receipts legacy ON ?5='' AND legacy.project=e.project AND legacy.actor=?2 AND legacy.revision=e.revision
         WHERE e.project=?1 AND e.revision<?6 AND e.actor<>?2 AND (e.target IS NULL OR e.target=?2)
@@ -1052,7 +1132,8 @@ class Research {
         FROM relevant WHERE reason IS NOT NULL AND (?7=1 OR acknowledged_at IS NULL)
       )
       SELECT r.revision,r.actor,r.entity,r.change_kind,r.page_version,r.created_at,r.message_id,r.message_kind,
-        r.reply_to,r.page,r.priority,r.reason,r.title,r.delivered_at,r.acknowledged_at,r.rn,r.total,
+        r.reply_to,r.page,r.origin,r.original_text,r.summary,r.priority,r.reason,r.title,r.delivered_at,r.acknowledged_at,
+        r.message_retrieved_at,r.message_acknowledged_at,r.rn,r.total,
         ps.short_id AS page_short_id,sa.short_id AS actor_short_id,json_extract(e.payload,'$.message.request_status') AS request_status,
         substr(coalesce(m.body,json_extract(e.payload,'$.correction.reason'),json_extract(e.payload,'$.page.details.statement'),
           json_extract(e.payload,'$.page.body'),json_extract(e.payload,'$.relation')),1,12000) AS body
@@ -1071,7 +1152,8 @@ class Research {
         const {total,rn,priority,body,...base}=r;
         const state=r.acknowledged_at?"acknowledged":r.delivered_at?"included":"new";
         const want=r.priority ? 4400 : state!=="new" ? 320 : r.message_id ? 3200 : 850;
-        const item={...base, state, body:clip(body,Math.min(want,Math.max(180,remaining-700)))};
+        const message_state=r.message_id ? (r.message_acknowledged_at?"acknowledged":r.message_retrieved_at?"retrieved":"sent") : null;
+        const item={...base, state, ...(r.message_id&&{message_state}), body:clip(body,Math.min(want,Math.max(180,remaining-700)))};
         if(item.body!==body)item.body_excerpt=true;
         const size=bytes(item);
         if(size>remaining&&output[key].length)break;
@@ -1084,6 +1166,9 @@ class Research {
     const delivered=[...output.important,...output.regular].filter(r=>r.state==="new").map(r=>r.revision);
     if(delivered.length) await this.run(`INSERT OR IGNORE INTO notice_receipts(project,actor,view_id,revision,delivered_at)
       SELECT ?,?,?,value,? FROM json_each(?)`,this.project,this.actor,view,now(),JSON.stringify(delivered));
+    const deliveredMessages=[...output.important,...output.regular].filter(r=>r.message_id).map(r=>r.message_id);
+    if(deliveredMessages.length) await this.run(`INSERT OR IGNORE INTO message_receipts(project,message_id,actor,retrieved_at)
+      SELECT ?,value,?,? FROM json_each(?)`,this.project,this.actor,now(),JSON.stringify(deliveredMessages));
     return output;
   }
   async ack(a) {
@@ -1102,7 +1187,11 @@ class Research {
     const statements=[this.sql(`INSERT INTO notice_receipts(project,actor,view_id,revision,delivered_at,acknowledged_at)
       SELECT ?,?,?,value,?,? FROM json_each(?) WHERE 1
       ON CONFLICT(project,actor,view_id,revision) DO UPDATE SET acknowledged_at=coalesce(notice_receipts.acknowledged_at,excluded.acknowledged_at)`,
-    this.project,this.actor,view,date,date,list)];
+    this.project,this.actor,view,date,date,list),
+      this.sql(`INSERT INTO message_receipts(project,message_id,actor,retrieved_at,acknowledged_at)
+        SELECT ?,m.id,?,?,? FROM messages m WHERE m.project=? AND m.revision IN (SELECT value FROM json_each(?))
+        ON CONFLICT(project,message_id,actor) DO UPDATE SET acknowledged_at=coalesce(message_receipts.acknowledged_at,excluded.acknowledged_at)`,
+      this.project,this.actor,date,date,this.project,list)];
     if(!view)statements.push(this.sql(`INSERT OR IGNORE INTO receipts(project,actor,revision,acknowledged_at)
       SELECT ?,?,value,? FROM json_each(?)`,this.project,this.actor,date,list));
     await this.batch(statements);
@@ -1149,11 +1238,19 @@ class Research {
       next:rows.length>limit?{before_ms:last.started_ms,before_trace:last.trace_id}:null};
   }
   async existing(requestId, fingerprint) {
-    const row = await this.first("SELECT revision,payload,fingerprint FROM events WHERE project=? AND actor=? AND request_id=?",
+    const row = await this.first("SELECT revision,payload,fingerprint,entity,kind FROM events WHERE project=? AND actor=? AND request_id=?",
       this.project, this.actor, requestId);
     if (!row) return null;
     if (row.fingerprint !== fingerprint) fail("REQUEST_ID_REUSED", "This request_id already belongs to another operation.");
-    return { ...JSON.parse(row.payload), revision: row.revision, replayed: true };
+    const result = { ...JSON.parse(row.payload), revision: row.revision, replayed: true };
+    if (["page.created", "artifact.registered"].includes(row.kind)) {
+      const artifact = await this.artifactInfo(row.entity);
+      if (artifact) {
+        result.artifact = artifact;
+        if (result.page) { result.page.artifact_number = artifact.id; result.page.artifact_type = artifact.artifact_type; }
+      }
+    }
+    return result;
   }
   async mutate(name, a) {
     const fingerprint = await hash([name, { ...a, session_id: this.actor }]);
@@ -1198,7 +1295,15 @@ class Research {
         const batch = await this.batch([...statements, this.sql(
           "UPDATE projects SET revision=?,state_hash=?,message_hash=? WHERE id=?", lastRevision, stateHash, messageHash, this.project)]);
         if (batch.some(entry => entry.success === false)) throw new Error("D1 batch failed");
-        return { ...change.payload, revision, replayed: false };
+        const result = { ...change.payload, revision, replayed: false };
+        if (change.artifact) {
+          const artifact = await this.artifactInfo(change.entity);
+          if (artifact) {
+            result.artifact = artifact;
+            if (result.page) { result.page.artifact_number = artifact.id; result.page.artifact_type = artifact.artifact_type; }
+          }
+        }
+        return result;
       } catch (error) {
         this.phase = "write.reconcile";
         const replay = await this.existing(a.request_id, fingerprint);
@@ -1214,9 +1319,51 @@ class Research {
     fail("RETRY", "Concurrent writes are still in progress. Retry with the same request_id.");
   }
   validateDetails(value) {
-    if (value.files?.some(file => !file.file_id && !file.location)) {
-      fail("INVALID_INPUT", "Every file reference requires file_id or location.");
+    for (const file of value.files ?? []) {
+      const isSpace = file.type === "space_page" || file.space_id !== undefined || file.page_id !== undefined || file.url !== undefined;
+      if (isSpace) {
+        if (file.type !== "space_page" || (!file.page_id && !file.url)) {
+          fail("INVALID_INPUT", "A Space reference requires type=space_page and an actual page_id or URL.");
+        }
+      } else {
+        if (!file.filename || !file.provider || (!file.library_file_id && !file.file_id && !file.location)) {
+          fail("INVALID_INPUT", "A file reference requires filename, provider, and a real file ID or location.");
+        }
+        if ((file.type === "library_file" || file.library_file_id) && file.provider !== "chatgpt_library") {
+          fail("INVALID_INPUT", "Library IDs require provider=chatgpt_library.");
+        }
+        if (file.type === "r2_file" && file.provider !== "r2") fail("INVALID_INPUT", "r2_file requires provider=r2.");
+        if (file.type === "external_file" && file.provider !== "external") fail("INVALID_INPUT", "external_file requires provider=external.");
+      }
     }
+    const proof = value.formal_proof;
+    const hasLibraryRef = ref => Boolean(ref && (ref.library_file_id || ref.file_id));
+    if (["kernel_checked", "reproduced"].includes(value.verification)) {
+      if (!proof?.formal_system || !proof?.verifier || !proof?.verifier_version || !proof?.command ||
+          proof.verification_result !== "accepted" || proof.verification_exit_code !== 0 ||
+          !hasLibraryRef(proof.proof_file) || !hasLibraryRef(proof.verification_log)) {
+        fail("VERIFICATION_EVIDENCE_REQUIRED", "kernel_checked requires an accepted zero-exit verifier result, verifier/version/command, formal proof file, and Library verification-log reference.");
+      }
+    }
+    if (value.verification === "reproduced") {
+      const reproduction = proof?.reproduction;
+      if (!reproduction?.environment || !reproduction?.verifier || !reproduction?.verifier_version ||
+          !reproduction?.command || reproduction.result !== "accepted" || reproduction.exit_code !== 0 ||
+          !hasLibraryRef(reproduction.log_file)) {
+        fail("REPRODUCTION_EVIDENCE_REQUIRED", "reproduced requires a second accepted zero-exit run, environment, verifier/version/command, and Library log reference.");
+      }
+    }
+    if (proof?.related_rn?.some(value => !/^RN-[1-9][0-9]*$/.test(value))) {
+      fail("INVALID_INPUT", "formal_proof.related_rn values must be RN numbers.");
+    }
+    if (proof?.related_artifacts?.some(value => !/^ART-[0-9]{6,}$/.test(value))) {
+      fail("INVALID_INPUT", "formal_proof.related_artifacts values must be ART numbers.");
+    }
+  }
+  async artifactInfo(page) {
+    const row = await this.first("SELECT number,artifact_type,created_at,registered_by FROM artifacts WHERE project=? AND page=?", this.project, page);
+    return row ? { number: row.number, id: artifactLabel(row.number), artifact_type: row.artifact_type,
+      created_at: row.created_at, registered_by: row.registered_by } : null;
   }
   create(a, revision, created) {
     const page = {
@@ -1225,13 +1372,27 @@ class Research {
       created_at: created, updated_at: created, details: a.details ?? {}, research_number: numberLabel(revision),
     };
     this.validateDetails(page.details);
+    if (a.artifact_type) page.artifact_type = a.artifact_type;
     const alias = page.id.slice(0, 8);
-    return { kind: "page.created", entity: page.id, version: page.version, alias, payload: { page }, statements: [
+    const statements = [
       this.sql("INSERT INTO pages(project,id,kind,title,body,status,version,created_at,updated_at,details) VALUES(?,?,?,?,?,?,?,?,?,?)",
         this.project, page.id, page.kind, page.title, page.body, page.status, page.version, created, created, JSON.stringify(page.details)),
       this.aliasStatement("page", page.id, alias),
       this.sql("INSERT INTO research_numbers(project,number,page) VALUES(?,?,?)", this.project, revision, page.id),
-    ] };
+    ];
+    if (a.artifact_type) statements.push(this.sql("INSERT INTO artifacts(project,page,artifact_type,registered_by,created_at) VALUES(?,?,?,?,?)",
+      this.project, page.id, a.artifact_type, this.actor, created));
+    return { kind: "page.created", entity: page.id, version: page.version, alias, artifact: Boolean(a.artifact_type),
+      payload: { page }, statements };
+  }
+  async register_artifact(a, revision, created) {
+    const page = await this.page(a.page_id);
+    const existing = await this.artifactInfo(page.id);
+    if (existing) fail("ARTIFACT_EXISTS", "This page is already registered as " + existing.id + ".");
+    return { kind: "artifact.registered", entity: page.id, artifact: true,
+      payload: { page, artifact_type: a.artifact_type },
+      statements: [this.sql("INSERT INTO artifacts(project,page,artifact_type,registered_by,created_at) VALUES(?,?,?,?,?)",
+        this.project, page.id, a.artifact_type, this.actor, created)] };
   }
   async publish(a, revision, created) {
     const change = this.create({ ...a, kind: a.kind ?? "method" }, revision, created);
@@ -1323,15 +1484,20 @@ class Research {
       fail("INVALID_RECIPIENT", "Choose another session in the project.");
     }
     return this.messageChange({ page, recipient, replyTo: a.reply_to, kind: a.kind ?? (a.reply_to ? "reply" : "discussion"),
-      body: a.body, important: a.important, requestStatus:a.request_status }, revision, created);
+      body: a.body, important: a.important, requestStatus:a.request_status, origin:a.origin,
+      originalText:a.original_text, summary:a.summary }, revision, created);
   }
-  messageChange({ page, recipient, replyTo, kind, body, important, requestStatus }, revision, created) {
+  messageChange({ page, recipient, replyTo, kind, body, important, requestStatus, origin, originalText, summary }, revision, created) {
     const message = { id: crypto.randomUUID(), revision, page, actor: this.actor, target: recipient,
-      reply_to: replyTo ?? null, kind, body, created_at: created, ...(requestStatus&&{request_status:requestStatus}) };
+      reply_to: replyTo ?? null, kind, body, created_at: created, origin:origin ?? "agent_report",
+      original_text:originalText ?? null, summary:summary ?? null,
+      delivery: { status:"sent", retrieved_at:null, acknowledged_at:null },
+      ...(requestStatus&&{request_status:requestStatus}) };
     important = Boolean(important || ["request", "correction"].includes(kind));
     return { kind: "message.sent", entity: message.id, target: recipient, important, payload: { message }, statements: [
-      this.sql("INSERT INTO messages(project,id,revision,page,actor,target,reply_to,kind,body,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-        this.project, message.id, revision, page, this.actor, recipient, message.reply_to, message.kind, message.body, created),
+      this.sql("INSERT INTO messages(project,id,revision,page,actor,target,reply_to,kind,body,created_at,origin,original_text,summary) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        this.project, message.id, revision, page, this.actor, recipient, message.reply_to, message.kind, message.body, created,
+        message.origin, message.original_text, message.summary),
     ] };
   }
   async assign(a, revision, created) {
@@ -1363,7 +1529,7 @@ class Research {
   }
 }
 
-const mutators = new Set(["create", "update", "relate", "send", "assign", "publish", "revise"]);
+const mutators = new Set(["create", "update", "relate", "send", "assign", "publish", "revise", "register_artifact"]);
 function jsonRpc(id, result) { return Response.json({ jsonrpc: "2.0", id, result }); }
 function rpcError(id, code, message, status = 200) {
   return Response.json({ jsonrpc: "2.0", id, error: { code, message } }, { status });
@@ -1452,12 +1618,13 @@ async function toolCall(env, owner, params, ctx, requestInfo) {
       }
     }
     targets=unique([...capturedTargets(args,result),...(research.targetPages??[]).map(x=>x.page)]).slice(0,16);
-    if (result?.page && ["create", "update", "publish", "revise"].includes(spec.name)) {
+    if (result?.page && ["create", "update", "publish", "revise", "register_artifact"].includes(spec.name)) {
       research.phase = "format.short_id";
       const shortID = await research.shortID("page", result.page.id);
-      if (spec.name === "publish" || spec.name === "revise") {
+      if (spec.name === "publish" || spec.name === "revise" || spec.name === "register_artifact") {
         result = { page_id: shortID, version: result.page.version, revision: result.revision,
-          research_number: result.page.research_number??null,
+          research_number: result.page.research_number??null, artifact_number: result.artifact?.id ?? result.page.artifact_number ?? null,
+          artifact_type: result.artifact?.artifact_type ?? result.page.artifact_type ?? null,
           replayed: result.replayed, ...(spec.name === "publish" && {
             linked: result.links?.length ?? 0, request_saved: Boolean(args.request),
           }) };

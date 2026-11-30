@@ -4,10 +4,13 @@
 
 ## 機能
 
-- Markdown・LaTeXの研究ページ、短縮ID、研究番号、バージョン履歴
+- Markdown・LaTeXの研究ページ、短縮ID、RN、バージョン履歴
+- 成果物パッケージのART自動採番（RN・ページIDは維持）
+- LibraryファイルとSpaceページの複数参照、形式証明・検証ログの記録
 - 複合検索、一括読み取り、関係する議論と依存先の表示
 - 研究対象と手法の宣言、担当、研究依頼、重要な変更の受領確認
-- リビジョンによる差分同期と、プロジェクトのイベント履歴のエクスポート
+- 出所付きメッセージ、取得 receipt、明示的ack、リビジョン差分同期
+- プロジェクトのイベント履歴のエクスポート
 - OAuth 2.1の認可コード＋PKCEによる、許可済みユーザー間でのD1共有
 - ツール呼び出しの処理時間、失敗コード、トレースIDを使った調査
 
@@ -20,6 +23,24 @@ node scripts/test.mjs
 ```
 
 ツールの入力スキーマは [worker/index.js](worker/index.js) とMCPの `tools/list` で確認できます。最初に `projects` で利用できるプロジェクトを確認し、`join` で研究セッションを作成できます。既存のセッションへ戻るときは `resume` にプロジェクト名とセッションIDを渡します。
+
+## 成果物・形式証明の登録
+
+既存の研究ページを成果物パッケージとして登録できます。`create` または `publish` に `artifact_type` を指定すると、ページ作成と同じD1バッチでART番号を発行します。既存ページには `register_artifact` を使います。
+
+`artifact_type` は `formal_proof`、`program`、`dataset`、`research_material`、`other` です。ART番号はD1内でグローバルに採番され、同じページへの二重登録は拒否されます。`request_id` の再送は既存イベントの再生として扱います。ART番号は既存のRNやページIDを置き換えません。`ART-000001` は `read`・`update`・`relate` などの `page_id` としても指定でき、`search` は `artifact_number` で絞り込めます。
+
+`details.files` は最大40件で、LibraryファイルとSpaceページを同じ配列に保持できます。Libraryファイルは `type: "library_file"` と `provider: "chatgpt_library"` を使い、実際に取得した `library_file_id`、`file_id`、`version_id`、`filename`、`location`、`description` を指定します。取得できないIDは省略してください。Spaceページは `type: "space_page"` を使い、`page_id` または `url` を指定します。`space_id` は実際に取得できた場合だけ追加します。
+
+形式証明では、既存の `details.statement` を命題、`details.conditions` を正確な仮定・条件として使用します。`details.verification` は `draft`、`formalized`、`kernel_checked`、`reproduced`、`failed` を受け付けます。検証器の情報は `details.formal_proof` に保存します。
+
+`kernel_checked` には、形式体系、検証器・バージョン、コマンド、`verification_result: "accepted"`、`verification_exit_code: 0`、証明ファイル参照、Library上の検証ログ参照が必要です。`reproduced` には別実行環境の受理結果とログ参照も必要です。MCPはLean等の検証器を実行しません。これらは実行環境から報告された証拠メタデータであり、ログの真正性を暗号学的に保証するものではありません。
+
+メッセージの `origin` は `user_directive`、`agent_proposal`、`agent_report`、`system_notice` から指定できます。`original_text` と `summary` は別々に保存されます。`send` の成功は保存を意味するだけで、受信を意味しません。受信側の `sync` は `message_receipts` に取得時刻を記録し、`ack` は明示的な確認時刻を記録します。
+
+## D1マイグレーション
+
+今回の追加マイグレーションは `drizzle/0004_artifacts_provenance.sql` です。既存テーブルの初期化・削除・既存RNの再採番は行いません。ローカルテストでは `scripts/test.mjs` が `0000`〜`0004` を順番に適用します。本番ではバックアップ後、対象D1に対してこのマイグレーションだけを適用し、テスト済みWorkerを別途デプロイしてください。本リポジトリの作業では本番DBへの適用・デプロイは行っていません。
 
 ## 自分のSitesに組み込む場合
 
