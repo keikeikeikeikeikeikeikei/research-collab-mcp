@@ -19,6 +19,10 @@ for (const id of [firstOld, secondOld]) {
 sqlite.exec(readFileSync(new URL("../drizzle/0001_short_ids.sql", import.meta.url), "utf8"));
 sqlite.exec(readFileSync(new URL("../drizzle/0002_collaboration.sql", import.meta.url), "utf8"));
 sqlite.exec(readFileSync(new URL("../drizzle/0003_oauth.sql", import.meta.url), "utf8"));
+sqlite.prepare("INSERT INTO messages(project,id,revision,page,actor,target,reply_to,kind,body,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
+  .run(oldProject, "legacy-message", 1, firstOld, firstOld, null, null, "discussion", "legacy message", "2026-11-27");
+sqlite.exec(readFileSync(new URL("../drizzle/0004_artifacts_provenance.sql", import.meta.url), "utf8"));
+assert.equal(sqlite.prepare("SELECT origin FROM messages WHERE id=?").get("legacy-message").origin, "legacy_unknown");
 let rejectNextPageAlias = false;
 class Statement {
   constructor(query, args = []) { this.query = query; this.args = args; }
@@ -85,7 +89,7 @@ function good(output) {
   return output.result;
 }
 assert.equal((await (await request("server/discover")).json()).result.supportedVersions[0], "2026-07-28");
-assert.equal((await (await request("tools/list")).json()).result.tools.length, 17);
+assert.equal((await (await request("tools/list")).json()).result.tools.length, 18);
 assert.equal((await request("tools/call", { name: "projects" }, "")).status, 401);
 
 const project = "abc";
@@ -164,6 +168,130 @@ assert.deepEqual(good(await tool(5, "read", { page_id: material.page.id })).page
 assert.equal(good(await tool(5, "search", { query: "proof.lean", kind: "material" })).items[0].id, material.page.id);
 assert.equal((await tool(5, "overview")).state.revision, sqlite.prepare("SELECT count(*) AS total FROM events").get().total);
 
+// ART registration, bundled Library/Space references, and formal-proof evidence.
+const libraryFiles = [
+  { type:"library_file", provider:"chatgpt_library", library_file_id:"lib-main", file_id:"file-main", version_id:"ver-main",
+    filename:"Main.lean", location:"Library/ABC/Main.lean", description:"Formal proof source" },
+  { type:"library_file", provider:"chatgpt_library", library_file_id:"lib-support", file_id:"file-support", version_id:"ver-support",
+    filename:"Support.lean", location:"Library/ABC/Support.lean", description:"Supporting declarations" },
+  { type:"space_page", space_id:"space-research", page_id:"space-page-1",
+    url:"https://chatgpt.com/g/g-p-example/space/space-page-1", description:"Research notes and discussion" },
+];
+const proofDetails = {
+  statement:"For every n in the stated domain, P(n).",
+  conditions:"n is a positive natural number; all definitions are in the declared Lean namespace.",
+  proof:"The proof term is stored in the referenced Lean source.",
+  assumptions:["Classical.choice"],
+  verification:"kernel_checked",
+  formal_proof:{
+    formal_system:"Lean 4", verifier:"Lean kernel", verifier_version:"4.15.0",
+    command:"lake env lean Main.lean", axioms:["Classical.choice"],
+    verification_result:"accepted", verification_exit_code:0,
+    proof_file:{library_file_id:"lib-main",file_id:"file-main",version_id:"ver-main",filename:"Main.lean"},
+    verification_log:{library_file_id:"lib-log",file_id:"file-log",version_id:"ver-log",filename:"lean.log"},
+    related_rn:["RN-1"], related_artifacts:["ART-000002"],
+  },
+  files:libraryFiles,
+};
+const artifactOne = good(await tool(0,"create",{
+  request_id:"artifact-auto-1",kind:"proof",title:"Kernel checked package",body:"Reusable formal proof package.",
+  artifact_type:"formal_proof",details:proofDetails,
+}));
+assert.equal(artifactOne.page.artifact_number,"ART-000001");
+assert.equal(artifactOne.page.artifact_type,"formal_proof");
+assert.equal(artifactOne.page.details.files.length,3);
+assert.deepEqual(artifactOne.page.details.files,libraryFiles);
+const artifactTwo = good(await tool(1,"publish",{
+  request_id:"artifact-auto-2",title:"Dataset package",body:"Reusable dataset package.",kind:"material",artifact_type:"dataset",
+}));
+assert.equal(artifactTwo.artifact_number,"ART-000002");
+const concurrentArtifacts = await Promise.all([0,1,2,3].map(i=>tool(i,"register_artifact",{
+  request_id:"artifact-concurrent-"+i,page_id:created[i].page.id,artifact_type:"research_material",
+})));
+concurrentArtifacts.forEach(good);
+const allArtifactNumbers = [artifactOne.page.artifact_number,artifactTwo.artifact_number,
+  ...concurrentArtifacts.map(x=>x.result.artifact_number)];
+assert.equal(new Set(allArtifactNumbers).size,6);
+assert.deepEqual(allArtifactNumbers.map(x=>Number(x.slice(4))).sort((a,b)=>a-b),[1,2,3,4,5,6]);
+const registerArgs={request_id:"artifact-replay",page_id:created[4].page.id,artifact_type:"program"};
+const registered=good(await tool(4,"register_artifact",registerArgs));
+const registeredReplay=good(await tool(4,"register_artifact",registerArgs));
+assert.equal(registeredReplay.replayed,true);
+assert.equal(registeredReplay.artifact_number,registered.artifact_number);
+assert.equal((await tool(4,"register_artifact",{...registerArgs,artifact_type:"dataset"})).error.code,"REQUEST_ID_REUSED");
+assert.equal((await tool(5,"register_artifact",{page_id:created[4].page.id,artifact_type:"program",request_id:"artifact-duplicate"})).error.code,"ARTIFACT_EXISTS");
+assert.equal(sqlite.prepare("SELECT count(*) AS n FROM artifacts WHERE project=?").get("test-owner/abc").n,7);
+const artifactMapping=sqlite.prepare("SELECT a.number,a.page,r.number AS rn FROM artifacts a JOIN research_numbers r ON r.project=a.project AND r.page=a.page WHERE a.project=? AND a.number=1").get("test-owner/abc");
+assert.equal(artifactMapping.page,artifactOne.page.id);
+const artifactRead=good(await tool(0,"read",{page_id:artifactOne.page.id}));
+const artifactReadByNumber=good(await tool(0,"read",{page_id:"ART-000001"}));
+assert.equal(artifactReadByNumber.page.id,artifactOne.page.id);
+assert.equal(artifactRead.page.artifact_number,"ART-000001");
+assert.equal(artifactRead.page.research_number,"RN-"+artifactMapping.rn);
+assert.equal(artifactRead.page.id,artifactMapping.page);
+assert.equal(good(await tool(0,"search",{artifact_number:"ART-000001"})).items[0].id,artifactOne.page.id);
+assert.equal(good(await tool(0,"search",{query:"Lean kernel"})).items.some(x=>x.id===artifactOne.page.id),true);
+const invalidKernel=await tool(0,"create",{
+  request_id:"invalid-kernel-checked",kind:"proof",title:"Rejected verifier run",body:"Must not be marked kernel checked.",
+  details:{verification:"kernel_checked",formal_proof:{formal_system:"Lean 4",verifier:"Lean kernel",verifier_version:"4.15.0",
+    command:"lake env lean Main.lean",verification_result:"rejected",verification_exit_code:1,
+    proof_file:{library_file_id:"lib-bad-proof"},verification_log:{library_file_id:"lib-bad-log"}}},
+});
+assert.equal(invalidKernel.error.code,"VERIFICATION_EVIDENCE_REQUIRED");
+const invalidReproduction=await tool(0,"update",{
+  request_id:"invalid-reproduction",page_id:artifactOne.page.id,expected_version:1,
+  details:{...proofDetails,verification:"reproduced"},
+});
+assert.equal(invalidReproduction.error.code,"REPRODUCTION_EVIDENCE_REQUIRED");
+const reproducedDetails={...proofDetails,verification:"reproduced",formal_proof:{...proofDetails.formal_proof,
+  reproduction:{environment:"Independent Linux runner",verifier:"Lean kernel",verifier_version:"4.15.0",
+    command:"lake env lean Main.lean",result:"accepted",exit_code:0,log_file:{library_file_id:"lib-reproduction-log"}}}};
+const reproduced=good(await tool(0,"update",{request_id:"reproduced-proof",page_id:artifactOne.page.id,
+  expected_version:1,details:reproducedDetails}));
+assert.equal(reproduced.page.details.verification,"reproduced");
+assert.equal(good(await tool(0,"search",{query:"Independent Linux runner"})).items[0].id,artifactOne.page.id);
+const proofStates=good(await tool(0,"create",{request_id:"proof-states",kind:"proof",title:"Verification states",body:"State coverage.",details:{verification:"draft"}}));
+assert.equal(proofStates.page.details.verification,"draft");
+const formalizedState=good(await tool(0,"update",{request_id:"proof-formalized",page_id:proofStates.page.id,expected_version:1,
+  details:{verification:"formalized",formal_proof:{formal_system:"Lean 4",proof_file:{library_file_id:"formalized-proof"}}}}));
+assert.equal(formalizedState.page.details.verification,"formalized");
+const failedState=good(await tool(0,"update",{request_id:"proof-failed",page_id:proofStates.page.id,expected_version:2,
+  details:{verification:"failed",formal_proof:{formal_system:"Lean 4",verification_result:"rejected",verification_exit_code:1}}}));
+assert.equal(failedState.page.details.verification,"failed");
+const otherArtifactSession=good(await call("join",{project:"other",create_project:true,request_id:"other-artifact-session"}));
+const otherProjectArtifact=good(await call("create",{project:"other",session_id:otherArtifactSession.session_id,
+  request_id:"other-project-artifact",kind:"material",title:"Cross-project artifact",body:"Global ART sequence.",artifact_type:"other"}));
+assert.equal(otherProjectArtifact.page.artifact_number,"ART-000008");
+
+// Sending, retrieval by sync, and explicit ack are three separate states.
+const receiptSession=good(await call("join",{project,request_id:"receipt-session"}));
+const provenanceMessage=good(await tool(0,"send",{
+  request_id:"provenance-send",to_session:receiptSession.session_id,kind:"discussion",important:true,
+  body:"AI-readable summary",origin:"user_directive",original_text:"Please preserve this exact user wording.",
+  summary:"User requests preservation of the exact wording.",
+}));
+assert.equal(provenanceMessage.message.origin,"user_directive");
+assert.equal(provenanceMessage.message.delivery.status,"sent");
+assert.equal(sqlite.prepare("SELECT count(*) AS n FROM message_receipts WHERE message_id=?").get(provenanceMessage.message.id).n,0);
+const receivedResponse=await call("sync",{project,session_id:receiptSession.session_id,limit:100});
+const received=good(receivedResponse);
+const receivedEvent=received.items.find(x=>(x.payload?.message?.id??x.payload?.id)===provenanceMessage.message.id);
+assert(receivedEvent);
+assert.equal(receivedEvent.payload.origin,"user_directive");
+assert.equal(receivedEvent.message_receipt.state,"retrieved");
+assert.equal(receivedResponse.context.inbox.important.find(x=>x.message_id===provenanceMessage.message.id).message_state,"retrieved");
+const recipientHistory=good(await call("history",{project,session_id:receiptSession.session_id,limit:100}));
+const recipientMessage=recipientHistory.items.find(x=>x.id===provenanceMessage.message.id);
+assert.equal(recipientMessage.original_text,"Please preserve this exact user wording.");
+assert.equal(recipientMessage.summary,"User requests preservation of the exact wording.");
+const senderHistory=good(await tool(0,"history",{limit:100}));
+const senderMessage=senderHistory.items.find(x=>x.id===provenanceMessage.message.id);
+assert(senderMessage.target_retrieved_at);
+assert.equal(senderMessage.target_acknowledged_at,null);
+good(await call("ack",{project,session_id:receiptSession.session_id,revisions:[provenanceMessage.revision]}));
+const acknowledgedHistory=good(await tool(0,"history",{limit:100}));
+assert(acknowledgedHistory.items.find(x=>x.id===provenanceMessage.message.id).target_acknowledged_at);
+assert.equal(sqlite.prepare("SELECT origin FROM messages WHERE id=?").get("legacy-message").origin,"legacy_unknown");
 
 const migrated = await Promise.all([firstOld, secondOld].map(session_id =>
   call("resume", { project: "preexisting", session_id }).then(good)));
@@ -284,7 +412,7 @@ try {
 assert.equal(recorded.length, 2);
 assert.equal(recorded[0].tool, "search");
 assert.equal(recorded[1].code, "PAGE_NOT_FOUND");
-assert(recorded.every(entry => entry.release === "1.2.0" && Number.isInteger(entry.duration_ms)));
+assert(recorded.every(entry => entry.release === "1.3.0" && Number.isInteger(entry.duration_ms)));
 assert.equal(JSON.stringify(recorded).includes("Confidential"), false);
 
 // Notification delivery, historical pages, broad search, declaration and telemetry.
@@ -355,7 +483,7 @@ assert(good(await tool(3,"stats",{aggregate:true})).items.some(x=>x.api==="publi
 assert(!JSON.stringify(good(await tool(3,"stats",{api:"search"}))).includes("exact phrase"));
 assert.equal(sqlite.prepare("SELECT count(*) AS n FROM research_numbers WHERE project=?").get("test-owner/abc").n,
   sqlite.prepare("SELECT count(*) AS n FROM pages WHERE project=?").get("test-owner/abc").n);
-console.log("PASS: legacy compatibility, migration, concurrent numbering, atomic publication, direct and team requests, forked receipts, reply delivery, budgeted notification paging, complex search, batch read, exact and grouped sync, and privacy-preserving telemetry.");
+console.log("PASS: legacy compatibility, ART sequencing/idempotency/concurrency, Library and Space references, formal proof evidence gates, message provenance and delivery receipts, atomic publication, direct/team requests, notification paging, search, read, sync, and telemetry.");
 
 const issuer = "https://test.invalid";
 const resource = issuer+"/external/mcp";
@@ -434,7 +562,7 @@ const second=await exchangeCode(memberEmails[1],"research.access");
 for (const token of [first.access_token,second.access_token]) {
   const listed=(await (await rpc("tools/list",{},token)).json()).result;
   assert.equal(listed.resultType,"complete");
-  assert.equal(listed.tools.length,17);
+  assert.equal(listed.tools.length,18);
   assert(listed.tools.some(tool=>tool.name==="stats"));
   assert(listed.tools.some(tool=>tool.name==="projects"));
   const resumed=good(await oauthCall("resume",args(0),token));
