@@ -1,0 +1,34 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1795780800000,
+      "tag": "0000_research",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1795780800001,
+      "tag": "0001_short_ids",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1795780800002,
+      "tag": "0002_collaboration",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1795780800003,
+      "tag": "0003_oauth",
+      "breakpoints": true
+    }
+  ]
+}

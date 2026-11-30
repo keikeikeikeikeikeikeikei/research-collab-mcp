@@ -1,0 +1,12 @@
+/dist/
+/.openai/hosting.json
+/.openai/local*
+.env
+.env.*
+.dev.vars
+.dev.vars.*
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+node_modules/
